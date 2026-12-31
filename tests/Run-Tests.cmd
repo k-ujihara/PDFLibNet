@@ -1,1 +1,5 @@
-@"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-Tests.ps1" %*
+@echo off
+setlocal
+rem Windows PowerShell does not find its own modules with the PSModulePath of PowerShell 7
+set "PSModulePath="
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Run-Tests.ps1" %*
