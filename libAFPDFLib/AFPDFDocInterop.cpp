@@ -288,11 +288,10 @@ void AFPDFDocInterop::SetSearchCaseSensitive(bool newVal){
 		return ((AFPDFDoc *)_ptr)->IsBusy();
 	}
 
-	void AFPDFDocInterop::SetSliceBox(int x, int y, int w, int h){
-		((AFPDFDoc *)_ptr)->SetSliceBox(x,y,w,h);
-	}
 	PDFPageInterop *AFPDFDocInterop::getPage(int page){
 		AFPDFDoc *doc =((AFPDFDoc *)_ptr);
+		if(doc->getDoc()==NULL)
+			return 0;
 		Page * p = doc->getDoc()->getCatalog()->getPage(page);
 		if(p)
 			return new PDFPageInterop(page,(void *)p,(void *)_ptr);
@@ -315,18 +314,3 @@ void AFPDFDocInterop::SetSearchCaseSensitive(bool newVal){
 		return doc->CancelThumbRender();
 	}
 
-	bool AFPDFDocInterop::GetSupportsMuPDF()
-	{
-		AFPDFDoc *doc =((AFPDFDoc *)_ptr);
-		return doc->SupportsMuPDF();
-	}
-	bool AFPDFDocInterop::GetUseMuPDF()
-	{
-		AFPDFDoc *doc =((AFPDFDoc *)_ptr);
-		return doc->GetUseMuPDF();
-	}
-	void AFPDFDocInterop::SetUseMuPDF(bool bUse)
-	{
-		AFPDFDoc *doc =((AFPDFDoc *)_ptr);
-		doc->SetUseMuPDF(bUse);
-	}

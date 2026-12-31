@@ -136,17 +136,20 @@ namespace PDFLibNet {
 
 		}
 
+		///<summary>MuPDF was removed: always false</summary>
+		[System::Obsolete("MuPDF was removed")]
 		property bool SupportsMuPDF{
 			bool get(){
-				return _pdfDoc->GetSupportsMuPDF();
+				return false;
 			}
 		}
+		///<summary>MuPDF was removed: always false, setting it does nothing</summary>
+		[System::Obsolete("MuPDF was removed")]
 		property bool UseMuPDF{
 			bool get(){
-				return _pdfDoc->GetUseMuPDF();
+				return false;
 			}
 			void set(bool bUse){
-				_pdfDoc->SetUseMuPDF(bUse);
 			}
 		}
 		///<sumary>
@@ -211,14 +214,6 @@ namespace PDFLibNet {
 		PointF PointUserToDev(PointF point);
 		PointF PointDevToUser(PointF point);
 
-		property System::Drawing::Rectangle SliceBox{
-			System::Drawing::Rectangle get(){
-				return System::Drawing::Rectangle(0,0,0,0);
-			}
-			void set(System::Drawing::Rectangle  value){
-				_pdfDoc->SetSliceBox(value.Left,value.Top,value.Width,value.Height);
-			}
-		}
 		property bool SearchCaseSensitive{
 			bool get(){
 				return _pdfDoc->GetSearchCaseSensitive();

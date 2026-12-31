@@ -21,9 +21,9 @@ namespace PDFLibNet{
 		_pdfDoc->SetRenderNotifyFinishedHandler(Marshal::GetFunctionPointerForDelegate(_internalRenderNotifyFinished).ToPointer());
 		long ret =_pdfDoc->RenderPage(hwnd,bForce,bEnableThread);
 		if(ret==10001)
-			throw gcnew System::OutOfMemoryException(ret.ToString());
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large to render");
 		
-		return true;
+		return ret==0;
 	}
 
 	bool PDFWrapper::RenderPage(IntPtr handler, System::Boolean bForce){
@@ -64,7 +64,9 @@ namespace PDFLibNet{
 		_pdfDoc->FitScreenHeight(hwnd);
 	}
 
+	///<returns>false if the file is damaged or has no pages</returns>
 	bool PDFWrapper::LoadPDF(System::IO::Stream ^stream){
+		bool loaded=false;
 		PDFLoadBegin();
 		try{
 			if (_binaryReader != nullptr)
@@ -82,7 +84,9 @@ namespace PDFLibNet{
 			if(_searchResults!=nullptr)
 				_searchResults->Clear();
 
-			if(_pdfDoc->LoadFromStream(ptr,_binaryReader->BaseStream->Length)==4) //errorEncrypted
+			long ret=_pdfDoc->LoadFromStream(ptr,_binaryReader->BaseStream->Length);
+			loaded = ret==0;
+			if(ret==4) //errorEncrypted
 				throw gcnew System::Security::SecurityException();
 			_pdfDoc->SetCurrentPage(1);	
 			_bLoading=false;
@@ -97,9 +101,11 @@ namespace PDFLibNet{
 		}finally{
 			
 		}
-		return true;
+		return loaded;
 	}
+	///<returns>false if the file can not be opened, is damaged or has no pages</returns>
 	bool PDFWrapper::LoadPDF(System::String ^fileName){
+		bool loaded=false;
 		
 		
 		PDFLoadBegin();
@@ -115,7 +121,9 @@ namespace PDFLibNet{
 			if(_searchResults!=nullptr)
 				_searchResults->Clear();
 
-			if(_pdfDoc->LoadFromFile(singleByte)==4) //errorEncrypted
+			long ret=_pdfDoc->LoadFromFile(singleByte);
+			loaded = ret==0;
+			if(ret==4) //errorEncrypted
 				throw gcnew System::Security::SecurityException();
 			_pdfDoc->SetCurrentPage(1);	
 			_bLoading=false;
@@ -130,7 +138,7 @@ namespace PDFLibNet{
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
-		return true;
+		return loaded;
 	} 
 
 
@@ -138,11 +146,10 @@ namespace PDFLibNet{
 		return FindText(sText,iPage,SearchOrder,bCaseSensitive,bBackward,bMarkAll,bWholeDoc,true);
 	}
 	long PDFWrapper::FindText(String ^sText, Int32 iPage, PDFSearchOrder SearchOrder, Boolean bCaseSensitive, Boolean bBackward, Boolean bMarkAll, Boolean bWholeDoc, Boolean bWholeWord){
-		return FindText(sText,iPage,SearchOrder,bCaseSensitive,bBackward,bMarkAll,bWholeDoc,true,false);
+		return FindText(sText,iPage,SearchOrder,bCaseSensitive,bBackward,bMarkAll,bWholeDoc,bWholeWord,false);
 	}
 	long PDFWrapper::FindText(String ^sText, Int32 iPage, PDFSearchOrder SearchOrder, Boolean bCaseSensitive, Boolean bBackward, Boolean bMarkAll, Boolean bWholeDoc, Boolean bWholeWord, Boolean stopOnFirstPageResults){
-		//IntPtr ptr = Marshal::StringToCoTaskMemUni(sText);
-		IntPtr ptr = Marshal::StringToCoTaskMemAnsi(sText);
+		IntPtr ptr = Marshal::StringToCoTaskMemUni(sText);
 		wchar_t *singleByte= (wchar_t*)ptr.ToPointer();
 
 		try{
@@ -152,6 +159,9 @@ namespace PDFLibNet{
 			}
 			
 			return _pdfDoc->FindString(singleByte,(long)iPage,(long)SearchOrder,(bool)bCaseSensitive,(bool)bBackward,(bool)bMarkAll,(bool)bWholeDoc,(bool)bWholeWord,(bool)stopOnFirstPageResults);
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
@@ -170,6 +180,9 @@ namespace PDFLibNet{
 			}
 			
 			return _pdfDoc->FindFirst(singleByte,(long)SearchOrder,bBackward, bWholeWord);
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
@@ -186,6 +199,9 @@ namespace PDFLibNet{
 			}
 			
 			return _pdfDoc->FindNext(singleByte);
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
@@ -201,6 +217,9 @@ namespace PDFLibNet{
 			}
 			
 			return _pdfDoc->FindPrior(singleByte);
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
@@ -231,6 +250,12 @@ namespace PDFLibNet{
 				throw gcnew Exception("Permissions error");
 			if(ret==-2)
 				throw gcnew Exception("Status error");
+			if(ret==10001)
+				throw gcnew System::OutOfMemoryException("The page is damaged or too large");
+			if(ret==1) //errOpenFile
+				throw gcnew InvalidOperationException("There is no open document");
+			if(ret==9) //errBadPageNum
+				throw gcnew ArgumentOutOfRangeException("fromPage, toPage");
 		}finally{
 			Marshal::FreeCoTaskMem(ptr);
 		}
@@ -283,6 +308,15 @@ namespace PDFLibNet{
 	///<sumary>
 	///Export current document executing an aparted thread.
 	///</sumary>
+	///<param name="fileName">
+	///Target file. If more than one page is exported, the page number is added before
+	///the extension: out.jpg gives out_001.jpg, out_002.jpg...
+	///</param>
+	///<returns>
+	///0, or an error code: 9 if a page does not exist, 10 if a file can not be written,
+	///10001 if a page is damaged or too large. Errors that happen after the wait
+	///(see waitProc) are not returned.
+	///</returns>
 	///<param name="waitProc">
 	///Time to wait while the export process is finished
 	///-1 to wait indefinitely
@@ -326,8 +360,7 @@ namespace PDFLibNet{
 				_gchRenderFinished = GCHandle::Alloc(_internalRenderFinished);
 			}
 		_pdfDoc->SetRenderFinishedHandler(Marshal::GetFunctionPointerForDelegate(_internalRenderFinished).ToPointer());
-		_pdfDoc->RenderPageThread((long)hwndHandle.ToInt32(),bForce);
-		return true;
+		return _pdfDoc->RenderPageThread((long)hwndHandle.ToInt32(),bForce)==0;
 	}
 
 	long PDFWrapper::ExportText(System::String ^fileName, System::Int32 firstPage, System::Int32 lastPage,System::Boolean physLayout,System::Boolean rawOrder)

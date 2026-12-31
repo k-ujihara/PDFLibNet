@@ -14,9 +14,6 @@ public:
 		bottom = b;
 	}
 	
-	bool NotEmpty(){
-		return (width>0 || height>0 || left>0 || top>0);
-	}
 	void OffsetRect(int dx, int dy){
 		::OffsetRect(this,dx,dy);
 	}
