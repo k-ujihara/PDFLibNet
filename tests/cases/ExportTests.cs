@@ -58,8 +58,14 @@ public static class NumberingTest
         Check("no extension, dotted folder", pages40, dir + "\\d.x", "out", 1, 2, 200, p => "out_" + p.ToString("000"));
         Check("two dots", pages40, dir + "\\e", "a.b.jpeg", 1, 2, 200, p => "a.b_" + p.ToString("000") + ".jpeg");
         // The second byte of these characters is 0x5C (a backslash) in Shift_JIS
-        Check("0x5C in name", pages40, dir + "\\f.x", "\u8868\u30BD", 1, 2, 200, p => "\u8868\u30BD_" + p.ToString("000"));
-        Check("0x5C after dot", pages40, dir + "\\g", "\u8868.\u30BD", 1, 2, 200, p => "\u8868_" + p.ToString("000") + ".\u30BD");
+        // PDFLibNet converts file names to the ANSI code page, so they only work if it has these characters
+        const string japanese = "\u8868\u30BD";
+        if (System.Text.Encoding.Default.GetString(System.Text.Encoding.Default.GetBytes(japanese)) == japanese)
+        {
+            Check("0x5C in name", pages40, dir + "\\f.x", "\u8868\u30BD", 1, 2, 200, p => "\u8868\u30BD_" + p.ToString("000"));
+            Check("0x5C after dot", pages40, dir + "\\g", "\u8868.\u30BD", 1, 2, 200, p => "\u8868_" + p.ToString("000") + ".\u30BD");
+        }
+        else Console.WriteLine("SKIP Japanese file names (the ANSI code page has no Japanese characters)");
         Check("4 digits", pages1000, dir + "\\h", "out.jpg", 998, 1000, 100, p => "out_" + p.ToString("0000") + ".jpg");
     }
 }
