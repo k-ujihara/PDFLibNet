@@ -48,6 +48,7 @@ See [tests/README.md](tests/README.md) (in Japanese).
 | `freetype-2.15.0` | FreeType |
 | `jpeg` | libjpeg-turbo |
 | `tests` | Regression tests |
+| `packaging` | Makes the zip file of a release |
 
 [THIRD-PARTY.md](THIRD-PARTY.md) lists the versions of the libraries, and what was changed in them.
 
@@ -55,6 +56,13 @@ See [tests/README.md](tests/README.md) (in Japanese).
 
 The file version is in `PDFLibNet/PDFLibNet.rc`. `AssemblyVersion` in `PDFLibNet/AssemblyInfo.cpp` stays at 2.0.0.0,
 because the DLL is strong-named: changing it breaks applications that were built with an earlier version.
+
+## Making a release
+
+1. Set the file version, commit, and tag the commit: `git tag v2.1.0.0`
+2. Run `packaging\Make-Release.cmd v2.1.0.0`. It builds the tag in a new folder, runs the tests, and makes
+   `packaging\results\PDFLibNet-2.1.0.0-x64.zip`. It does not publish anything.
+3. Push the tag, and attach the zip file to a GitHub release.
 
 ## Changes in 2.1.0.0
 
