@@ -27,7 +27,6 @@ public:
 	bool CancelThumbRender( void );
 	void SetUserPassword(char *pass);
 	void SetOwnerPassword(char *pass);
-	void SetSliceBox(int x, int y, int w, int h);
 	//long SavePDF(char *fileName);
 	long SaveJpg(char *fileName,int firstPage, int lastPage,float renderDPI, int quality, int waitProc);
 	long SaveTxt(char *fileName,int firstPage, int lastPage,bool physLayout, bool rawOrder,bool htmlMeta);
@@ -117,8 +116,5 @@ public:
 	char *GetCreationDate();
 	char *GetLastModifiedDate();
 	
-	bool GetSupportsMuPDF();
-	bool GetUseMuPDF();
-	void SetUseMuPDF(bool bUse);
 };
 

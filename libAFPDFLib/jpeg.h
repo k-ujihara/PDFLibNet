@@ -1,7 +1,7 @@
 #pragma once
 extern "C"
 {
-#include "..\jpeg\jpeglib.h"
+#include "..\jpeg\src\jpeglib.h"
 }
 
 #define USES_CONVERSION ;

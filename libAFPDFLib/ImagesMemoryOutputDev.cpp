@@ -27,7 +27,7 @@ ImagesMemoryOutputDev::~ImagesMemoryOutputDev() {
   //gfree(fileRoot);
 }
 
-void ImagesMemoryOutputDev::drawImageMask(GfxState *state, Object *ref, Stream *str, int width, int height, GBool invert, GBool inlineImg) {
+void ImagesMemoryOutputDev::drawImageMask(GfxState *state, Object *ref, Stream *str, int width, int height, GBool invert, GBool inlineImg, GBool interpolate) {
 	int c;
 	int size, i;
 	ImageInfo *img =new ImageInfo();
@@ -103,7 +103,7 @@ typedef unsigned short      WORD;
 
 #define RGB(r, g ,b)  ((DWORD) (((BYTE) (r) | ((WORD) (g) << 8)) | (((DWORD) (BYTE) (b)) << 16))) 
 
-void ImagesMemoryOutputDev::drawImage(GfxState *state, Object *ref, Stream *str,int width, int height,GfxImageColorMap *colorMap,int *maskColors, GBool inlineImg) 
+void ImagesMemoryOutputDev::drawImage(GfxState *state, Object *ref, Stream *str,int width, int height,GfxImageColorMap *colorMap,int *maskColors, GBool inlineImg, GBool interpolate) 
 {
   ImageStream *imgStr;
   Guchar *p;
@@ -195,14 +195,19 @@ void ImagesMemoryOutputDev::drawImage(GfxState *state, Object *ref, Stream *str,
     imgStr = new ImageStream(str, width, colorMap->getNumPixelComps(),colorMap->getBits());
     imgStr->reset();
 	img->numcomps = colorMap->getNumPixelComps();
+	//getLine returns NULL when the data ends early: the missing lines are zeros
+	Guchar *emptyLine = (Guchar *)gmallocn(width, img->numcomps);
+	memset(emptyLine, 0, width * img->numcomps);
     // for each line...
 	for (y = 0; y < height; ++y) 
 	{
 		// write the line
 		p = imgStr->getLine();
+		if(!p)
+			p = emptyLine;
 		for (x = 0; x < width; ++x) 
 		{
-			colorMap->getRGB(p, &rgb);
+			colorMap->getRGB(p, &rgb, state->getRenderingIntent());
 			
 			//Resize buffer preserving items
 			if((count+colorMap->getNumPixelComps()+1)>bufSize){
@@ -234,6 +239,7 @@ void ImagesMemoryOutputDev::drawImage(GfxState *state, Object *ref, Stream *str,
 	}
 	img->size=count;
 	
+    gfree(emptyLine);
     delete imgStr;
   }
   _Images.Add(*img);

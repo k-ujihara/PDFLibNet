@@ -35,7 +35,8 @@ namespace PDFLibNet
 			if(p){
 				_page=p;
 				_loaded=true;
-			}
+			}else
+				throw gcnew System::InvalidOperationException("The page does not exist");
 		}
 	}
 
@@ -46,7 +47,12 @@ namespace PDFLibNet
 
 	void PDFPage::extractImages(){
 		loadPage();
-		_page->extractImages();
+		try{
+			_page->extractImages();
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
+		}
 	}
 
 	void PDFPage::_RenderNotifyFinished(int page, bool bSuccess){
@@ -288,8 +294,17 @@ namespace PDFLibNet
 	System::String ^PDFPage::ExtractText(System::Drawing::Rectangle rect)
 	{
 		loadPage();
-		wchar_t * res = _page->extractText(rect.Left,rect.Top,rect.Right,rect.Bottom);
-		return gcnew String(res);
+		try{
+			wchar_t * res = _page->extractText(rect.Left,rect.Top,rect.Right,rect.Bottom);
+			if(res==0)
+				return String::Empty;
+			String ^text = gcnew String(res);
+			delete[] res;
+			return text;
+		}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
+		}
 	}
 	
 	xPDFStream::xPDFStream(System::IO::Stream ^stream)

@@ -10,9 +10,6 @@
 #include "CRect.h"
 #include "AuxOutputDev.h"
 
-#ifdef _MUPDF
-	#include "mupdfEngine.h"
-#endif
 
 void InitGlobalParams(char *configFile);
 typedef int (__stdcall *NOTIFYHANDLE)();
@@ -32,19 +29,17 @@ public:
 	long PageFound;
 };
 
+struct ExportJob;
+
 // AFPDFDoc command target
  class AFPDFDoc 
 {
 private:
-	#ifdef _MUPDF
-		mupdfEngine *_mupdf;
-	#endif
 	PageMemory	*_bitmapCache[MAX_BITMAP_CACHE+1];
 	int			 _pageCached[MAX_BITMAP_CACHE+1];
 	int			 _countCached;
 	bool		m_searchWholeWord;
 	bool		_needNonText;
-	bool		_useMuPDF;
 	PageMemory *GetBitmapCache(int page);
 	void InvalidateBitmapCache();
 	void RemoveFromCache(int page);
@@ -65,10 +60,10 @@ protected:
 	bool m_PageRenderedByThread;
 	bool getNeedNonText();
 	void setNeedNonText(bool needs);
-	HANDLE hExportJpgCancel;
 	HANDLE hRenderFinished;
-	HANDLE hExportJpgCancelled;
-	HANDLE hExportJpgFinished;
+	bool m_renderFailed;	//The last page could not be rendered
+	long CheckCurrentPage();
+	void CloseDoc();
 	CRITICAL_SECTION hgMutex;
 	PDFDoc *createDoc(char *FileName);
 public:
@@ -81,6 +76,8 @@ private:
 	BaseStream *m_LastOpenedStream;
 	HANDLE m_renderingThread;
 	HANDLE m_exportJpgThread;
+	ExportJob *m_exportJob;
+	void ReleaseExportJob();
 	HANDLE m_renderThumbs;
 	Queue m_QueuedThumbs;
 	DynArray<CPDFSearchResult> m_Selection;
@@ -96,7 +93,6 @@ private:
 	string_type m_OwnerPassword;
 	string_type m_UserPassword;
 	CRect m_bbox;
-	CRect m_sliceBox;
 	double __x0;
 	double __y0;
 
@@ -134,16 +130,12 @@ public:
 	long LoadFromFile(char *FileName, char *user_password, char *owner_password);
 	long LoadFromFile(char *FileName, char *user_password);
 	long LoadFromFile(char *sFileName);
-	bool LoadFromMuPDF();
 	void SetUserPassword(char *user_password);
 	void SetOwnerPassword(char *owner_password);
-	void SetSliceBox(int x, int y, int w, int h);
 	long RenderPage(long lhWnd);
 	long RenderPage(long lhWnd, bool bForce);
 	long RenderPage(long lhWnd, bool bForce, bool enableThread);
-	long RenderPageMuPDF(long lhWnd, bool bForce, bool enableThread);
 	long RenderPageThread(long lhWnd, bool bForce);
-	long RenderPageThreadMuPDF(long lhWnd, bool bForce);
 	long GetCurrentPage(void);
 	void SetCurrentPage(long newVal);
 	long GetCurrentX(void);
@@ -214,7 +206,7 @@ public:
 	void PreserveSearchResults();
 	void RecoverSearchResults();
 	long GetSearchCount();
-	int findpage(int num, int gen){ return m_PDFDoc->findPage(num,gen);	}
+	int findpage(int num, int gen){ return m_PDFDoc ? m_PDFDoc->findPage(num,gen) : 0;	}
 	void Dispose();
 
 	wchar_t * getTitle();
@@ -226,39 +218,40 @@ public:
 	char * getCreationDate();
 	char * getLastModifiedDate();
 
-	//Add support for MuPDF
-	bool SupportsMuPDF(){
-#ifndef _MUPDF_H_
-		return false;
-#else
-		if(m_LastOpenedFile.getLength()==0 && this->m_LastOpenedStream!=0)
-			return false;
-		else
-			return true;
-#endif
-	}
-
-	bool GetUseMuPDF(){
-		#ifndef _MUPDF
-			return false;
-		#endif
-		return _useMuPDF;
-	}
-	void SetUseMuPDF(bool buse){
-		#ifdef _MUPDF
-			_useMuPDF =buse;
-			//InvalidateBitmapCache();
-		#endif
-	}
 };
 
-struct ExportParams{
-	AFPDFDoc * _this;
+//State of one jpg export. It is shared by the document and the export thread,
+//and deleted by the last one to release it, so the thread can outlive the document.
+struct ExportJob{
+	AFPDFDoc * _this;	//Not valid once detached, except while Dispose waits for the thread
 	char *fileName;
 	int fromPage;
 	int toPage;
 	int quality;
 	float renderDPI;
 	int rotation;
-	int WaitTime;
+	volatile long result;	//0, or the error code of a failed export
+
+	HANDLE hCancel;
+	HANDLE hFinished;
+	PDFDoc *doc;
+	SplashOutputDev *splashOut;
+
+	ExportJob(AFPDFDoc *owner, const char *file);
+	void AddRef();
+	void Release();
+	//Marks the start of a call to a user handler. Returns false if the document was disposed
+	bool BeginCallback();
+	//Returns false if the document was disposed during the call: doc and splashOut are gone
+	bool EndCallback();
+	//Stops the export and returns when it no longer uses the document
+	void Detach();
+	void DeleteDoc();
+	static GBool AbortCheck(void *data);
+private:
+	~ExportJob();
+	volatile LONG refs;
+	volatile LONG detached;
+	bool inCallback;
+	CRITICAL_SECTION lock;
 };

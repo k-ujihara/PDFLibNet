@@ -81,6 +81,10 @@ namespace PDFLibNet
 			}
 		}
 		System::Drawing::Image ^GetImage(int index);
+		///<summary>
+		///Get the text inside a rectangle. The unit is the point (1/72 inch), and the origin is the
+		///top left corner of the displayed page. A character is included if its center is inside
+		///</summary>
 		String ^ExtractText(System::Drawing::Rectangle rect);
 		//String ^ExtractWord(System::Drawing::Point p);
 		//String ^ExtractWord(System::Drawing::Point p, int iWord, int iCount);
@@ -123,7 +127,12 @@ namespace PDFLibNet
 				System::IO::MemoryStream ^mems =  gcnew System::IO::MemoryStream();
 				xPDFStream ^str =gcnew xPDFStream((System::IO::Stream ^)mems);
 				
-				_page->getTextStream(str->GetWritePointer());
+				try{
+					_page->getTextStream(str->GetWritePointer());
+				}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
+		}
 				//swr->Flush();
 				mems->Flush();
 				return str;
@@ -133,7 +142,13 @@ namespace PDFLibNet
 			String ^get(){
 				loadPage();
 				if(_text==nullptr){
-					wchar_t *text=_page->getText();
+					wchar_t *text;
+					try{
+						text=_page->getText();
+					}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
+		}
 					if(text!=0){
 						_text = gcnew String(text);
 					}else 
@@ -144,9 +159,14 @@ namespace PDFLibNet
 		}
 		Boolean HasText(Int32 x, Int32 y){
 			loadPage();
-			if(_page)
+			if(!_page)
+				return false;
+			try{
 				return _page->hasText(x,y);
-			return false;
+			}catch(System::Runtime::InteropServices::SEHException ^e){
+			//Native exception: invalid size in the file, or out of memory
+			throw gcnew System::OutOfMemoryException("The page is damaged or too large",e);
+		}
 		}
 
 		

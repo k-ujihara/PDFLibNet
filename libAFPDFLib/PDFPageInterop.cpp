@@ -55,7 +55,7 @@ PDFPageInterop::PDFPageInterop(int page, void *lptr,void *pdfDoc)
 PDFPageInterop::~PDFPageInterop(void)
 {
 	if(_text)
-		delete _text;
+		delete (TextPage *)_text;
 	if(_images)
 		delete _images;
 }
@@ -138,74 +138,44 @@ wchar_t *PDFPageInterop::extractText()
 	return EmptyChar;
 #endif
 }
-wchar_t *PDFPageInterop::extractText(int xMin, int yMin, int xMax, int yMax) //Extract text from coordinates
+//Extract the text inside a rectangle, in points (1/72 inch) from the top left corner of the displayed page.
+//Returns NULL if there is no text. The caller deletes the result with delete[]
+wchar_t *PDFPageInterop::extractText(int xMin, int yMin, int xMax, int yMax)
 {
-	AFPDFDoc *doc = (AFPDFDoc *)_pdfDoc;
-	int x0, x1,y0,y1;
 	takeText();
 	TextPage *txt =(TextPage *)_text;
-	this->CvtUserToDev(xMin,yMin,&x0,&y0);
-	this->CvtUserToDev(xMax,yMax,&x1,&y1);
+	if(!txt)
+		return NULL;
 
-	GString *s1 = txt->getText(x0,y0,x1,y1);
-	GBool isUnicode=gFalse;
-	
-	if(s1 && s1->getLength()>0){
-		int size=s1->getLength();
-		wchar_t *ret = NULL;
-			
-		GBool isUnicode=gFalse;
-		Unicode u;
-		int i;
-		if ((s1->getChar(0) & 0xff) == 0xfe && (s1->getChar(1) & 0xff) == 0xff) {
-			isUnicode = gTrue;
-			i = 2;
-		} else {
-			isUnicode = gFalse;
-			i = 0;
-		}
-		//Unicode Support
-		if(!isUnicode)
-			ret = UTF8translate(s1->getCString());
-		if(ret==NULL)
-		{
-			ret =new wchar_t[size+1];
-			int j=0;
-
-			while (i < s1->getLength()) {
-				  if (isUnicode) {
-						u = ((s1->getChar(i) & 0xff) << 8) | (s1->getChar(i+1) & 0xff);
-						i += 2;
-				  } else {
-						u = s1->getChar(i) & 0xff;
-						++i;
-				  }
-				  ret[j] = u;
-				  j++;
-			}
-
-			ret[j]='\0';
-			
-			delete s1;
-			delete txt;	
-		}
+	//The text was taken at the rendering resolution
+	const double scale = dpi/72.0;
+	//The result has to be UTF-8, whatever encoding the user selected for the exported files
+	GString *encoding = globalParams->getTextEncodingName();
+	GString *s = NULL;
+	globalParams->setTextEncoding("UTF-8");
+	try{
+		s = txt->getText(xMin*scale,yMin*scale,xMax*scale,yMax*scale);
+	}catch(...){
+		globalParams->setTextEncoding(encoding->getCString());
+		delete encoding;
+		throw;
 	}
-	delete s1;
-	return EmptyChar;
+	globalParams->setTextEncoding(encoding->getCString());
+	delete encoding;
+
+	wchar_t *ret = NULL;
+	if(s && s->getLength()>0)
+		ret = UTF8translate(s->getCString());
+	delete s;
+	return ret;
 }
-bool PDFPageInterop::hasText(int x, int y)	//Return true if the point is in text bounds
+//Return true if the point is in text bounds. Same coordinates as extractText
+bool PDFPageInterop::hasText(int x, int y)
 {
-	AFPDFDoc *doc = (AFPDFDoc *)_pdfDoc;
-	int x0, x1,y0,y1;
 	takeText();
 	TextPage *txt =(TextPage *)_text;
-	CvtUserToDev(x,y,&x0,&y0);
-	
-	if(txt){
-		if(txt->hasText(x0,y0))
-			return true;
-	}
-	return false;
+	const double scale = dpi/72.0;
+	return txt && txt->hasText(x*scale,y*scale);
 }
 
 void PDFPageInterop::extractImages()
@@ -217,7 +187,13 @@ void PDFPageInterop::extractImages()
 		ImagesMemoryOutputDev *img=(ImagesMemoryOutputDev *)_images;
 		if(doc->IsBusy())
 			while(doc->IsBusy()) Sleep(50);
-		doc->getDoc()->displayPage(img,this->_page,72,72,0,gTrue,gFalse,gFalse,0,0);
+		try{
+			doc->getDoc()->displayPage(img,NULL,this->_page,72,72,0,gTrue,gFalse,gFalse,0,0);
+		}catch(...){
+			delete img;
+			_images=0;
+			throw;
+		}
 	}
 }
 
@@ -253,12 +229,15 @@ void PDFPageInterop::takeText()
 	AFPDFDoc *doc = (AFPDFDoc *)_pdfDoc;
 	//Extract text
 	if(_text==0 || doc->GetRenderDPI()!=dpi){
-		if(_text)	delete _text;
-		TextOutputDev *txt = new TextOutputDev(NULL,gTrue,gFalse,gFalse);
+		if(_text)	delete (TextPage *)_text;
+		_text=0;
+		TextOutputControl control;
+		control.mode = textOutPhysLayout;
+		TextOutputDev *txt = new TextOutputDev((char *)NULL,&control,gFalse);
 		if(doc->IsBusy())
 			while(doc->IsBusy()) Sleep(50);
 		dpi = doc->GetRenderDPI();
-		doc->getDoc()->displayPage(txt,_page,dpi,dpi,0,gFalse,gFalse,gFalse);
+		doc->getDoc()->displayPage(txt,NULL,_page,dpi,dpi,0,gFalse,gFalse,gFalse);
 		((Page *)_pdfPage)->getDefaultCTM(ctm, dpi, dpi, 0,  gFalse, gFalse);
 		_ctmdpi=dpi;
 		_text = txt->takeText();
@@ -282,12 +261,12 @@ void PDFPageInterop::CvtUserToDev(int xu, int yu,int *xd,int *yd){
     *yd = (int)(ctm[1] * xu + ctm[3] * yu + ctm[5] + 0.5);
 }
 
-static void WriteToGString(void *stream,char *str, int len)
+static void WriteToGString(void *stream,const char *str, int len)
 {
 	GString *gstr =(GString *)stream;
 	gstr->append(str,len);
 }
-static void WriteToCString(void *stream,char *str, int len)
+static void WriteToCString(void *stream,const char *str, int len)
 {
 #ifdef PDFLIBNET_ORIGINAL
 	CString *gstr =(CString *)stream;
@@ -299,8 +278,10 @@ void PDFPageInterop::getTextStream(void *stream){
 	TextOutputFunc fn=(TextOutputFunc)&::OutputToDelegate;
 	AFPDFDoc *doc = (AFPDFDoc *)_pdfDoc;
 	
-	TextOutputDev *txt= new TextOutputDev((TextOutputFunc)fn,(void *)stream,gTrue,gFalse);
-	doc->getDoc()->displayPage(txt,_page,72,72,0,gFalse,gFalse,gFalse);
+	TextOutputControl control;
+	control.mode = textOutPhysLayout;
+	TextOutputDev *txt= new TextOutputDev((TextOutputFunc)fn,(void *)stream,&control);
+	doc->getDoc()->displayPage(txt,NULL,_page,72,72,0,gFalse,gFalse,gFalse);
 	delete txt;
 
 }
@@ -314,11 +295,13 @@ wchar_t *PDFPageInterop::getText(){
 	UnicodeMap *map=globalParams->getTextEncoding();
 	
 	
-	TextOutputDev *txt= new TextOutputDev((TextOutputFunc)&WriteToGString,(void *)s1,gTrue,gFalse);
+	TextOutputControl control;
+	control.mode = textOutPhysLayout;
+	TextOutputDev *txt= new TextOutputDev((TextOutputFunc)&WriteToGString,(void *)s1,&control);
 	if(doc->IsBusy())
 		while(doc->IsBusy()) 
 			Sleep(50);
-	doc->getDoc()->displayPage(txt,_page,72,72,0,gFalse,gTrue,gFalse);
+	doc->getDoc()->displayPage(txt,NULL,_page,72,72,0,gFalse,gTrue,gFalse);
 	
 	int size = s1->getLength();
 	if(size>0){

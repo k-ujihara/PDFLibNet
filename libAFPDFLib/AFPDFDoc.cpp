@@ -3,6 +3,7 @@
 #include "jpeg.h"
 #include "error.h"
 #include "StreamCallback.h"
+#include "StdStreamRedirect.h"
 //#include "InfoOutputDev.h"
 //#include "GFXOutputDev.h"
 /*#include "gfxdevice.h"
@@ -118,7 +119,6 @@
 			//Initialize default settings
 			globalParams->setupBaseFonts(baseDir);
 			globalParams->setErrQuiet(gFalse);
-			globalParams->setEnableT1lib("no");
 			globalParams->setEnableFreeType("yes");
 			globalParams->setPSEmbedCIDPostScript(1);
 			globalParams->setPSEmbedCIDTrueType(1);
@@ -403,6 +403,8 @@
 			return (EmptyChar);			
 		}
 
+		if(doc==NULL)
+			return (EmptyChar);
 		doc->getDocInfo(&info);
 		if (info.isDict()) {
 			Dict *infoDict = info.getDict();
@@ -456,9 +458,12 @@
 	void		AFPDFDoc::RemoveFromCache(int page){
 		for(int i=0;i<MAX_BITMAP_CACHE;i++){
 			if(_pageCached[i]==page){
-				_bitmapCache[i]->Dispose();
-				delete _bitmapCache[i];
+				if(_bitmapCache[i]!=0){
+					_bitmapCache[i]->Dispose();
+					delete _bitmapCache[i];
+				}
 				_bitmapCache[i]=0;
+				_pageCached[i]=0;
 				return;
 			}
 		}
@@ -529,26 +534,23 @@
 	, __y0(0)
 	, m_ExportProgressHandle(0)
 	, m_exportJpgThread(0)
-	, hExportJpgCancel(0)
+	, m_exportJob(0)
+	, m_renderFailed(false)
 	, _countCached(-1)
 	, m_RenderFinishHandle(0)
 	, m_PageRenderedByThread(0)
-	, m_sliceBox(0,0,0,0)
 	, m_LastOpenedStream(0)
 	, m_QueuedThumbs(1024)
 	, m_renderThumbs(0)
 	, m_thumbOut(0)
-#ifdef _MUPDF
-	, _mupdf(0)
-#endif
-	, _useMuPDF(false)
 	{
 		
 		// GMutex m;
 		gInitMutex(&hgMutex);
 
 		//hgMutex = CreateMutex(NULL,FALSE,NULL);
-		hRenderFinished = CreateEvent(NULL,TRUE,FALSE,TEXT("RenderFinishedEvent"));
+		//Unnamed events: a name would be shared with other instances and processes
+		hRenderFinished = CreateEvent(NULL,TRUE,FALSE,NULL);
 
 		for(int i=0;i<MAX_BITMAP_CACHE;i++){
 			_bitmapCache[i]=0;
@@ -563,7 +565,7 @@
 		m_Outline=0;
 		//Redirect
 #ifdef  _DEBUG
-		freopen( "C:\\stderr.log", "w", stderr );
+		redirectStdStream( "C:\\stderr.log", stderr );
 #endif
 	}
 
@@ -590,16 +592,9 @@
 			CloseHandle(m_renderingThread);
 			m_renderingThread=0;
 		}
-		if(m_exportJpgThread){
-			DWORD exitcode=0;
-			GetExitCodeThread(m_renderingThread,&exitcode);
-			if(exitcode==STILL_ACTIVE){
-				::SetEvent(hExportJpgCancel);
-				::WaitForSingleObject(hExportJpgFinished,INFINITE);
-				//TerminateThread(m_exportJpgThread,exitcode);
-			}
-			CloseHandle(m_exportJpgThread);
-			m_exportJpgThread=0;
+		if(m_exportJob){
+			m_exportJob->Detach();
+			ReleaseExportJob();
 		}
 
 		if(m_LastOpenedStream)
@@ -625,12 +620,6 @@
 			m_PDFDoc=0;
 		}
 
-#ifdef _MUPDF
-		if(_mupdf!=0){
-			delete _mupdf;
-			_mupdf=0;
-		}
-#endif
 	}
 
 
@@ -649,6 +638,40 @@
 	}
 
 	
+	//Displays a page. Damaged files can ask for invalid sizes, and xpdf reports it with an exception
+	static bool displayPage(Page *page, OutputDev *out, double dpi, int rotate,
+		GBool (*abortCheck)(void *)=NULL, void *abortData=NULL)
+	{
+		try{
+			page->display(out,NULL,dpi,dpi,rotate,gFalse,gTrue,gFalse,abortCheck,abortData);
+			return true;
+		}catch(...){
+			error(errSyntaxError,-1,"Invalid size or out of memory while rendering the page");
+			return false;
+		}
+	}
+
+	//Deletes the document and forgets everything that belongs to it
+	void AFPDFDoc::CloseDoc(){
+		m_LastOpenedStream=0;	//PDFDoc deletes the stream
+		m_LastOpenedFile.clear();
+		m_Outline=0;
+		m_Bitmap=0;				//It was in the cache
+		m_Selection.RemoveAll();
+		m_SearchStarted=false;
+		if(m_PDFDoc!=0){
+			delete m_PDFDoc;
+			m_PDFDoc=0;
+		}
+	}
+
+	//Checks that the current page exists
+	long AFPDFDoc::CheckCurrentPage(){
+		if(m_CurrentPage<1)
+			m_CurrentPage=1;
+		return m_CurrentPage<=m_PDFDoc->getNumPages() ? 0 : errBadPageNum;
+	}
+
 	PDFDoc *AFPDFDoc::createDoc(char *FileName){
 		PDFDoc *pdfDoc;
 		if(FileName==NULL)
@@ -657,7 +680,7 @@
 		if(m_LastOpenedFile.getLength()==0 && this->m_LastOpenedStream!=0){
 			Object obj;
 			obj.initNull();
-			pdfDoc = new PDFDoc((BaseStream *)m_LastOpenedStream->makeSubStream(0,0,((StreamCallback *)m_LastOpenedStream)->getLength(),&obj));
+			pdfDoc = new PDFDoc((BaseStream *)m_LastOpenedStream->makeSubStream(0,gFalse,0,&obj));
 		}
 		else
 			pdfDoc = new PDFDoc(new GString(FileName), NULL,NULL);
@@ -671,7 +694,7 @@
 				//Si no se especifico clave salimos
 				if(m_OwnerPassword.size()<=0 && m_UserPassword.size()<=0) {
 					delete pdfDoc;
-					pdfDoc=NULL;
+					return NULL;
 				}else{
 					//Si no se especifico una de las claves, usamos la misma para ambos
 					if(m_UserPassword.size()<=0){
@@ -693,8 +716,7 @@
 			{
 				//En caso de error, regresamos NULL
 				delete pdfDoc;
-				pdfDoc=NULL;
-				//return PDFDoc->getErrorCode();
+				return NULL;
 			}
 			
 		}
@@ -728,24 +750,13 @@
 			delete m_splashOut;
 			m_splashOut=0;
 		}
-		//Close the stream
-		if(m_LastOpenedStream)
-		{
-			m_LastOpenedStream->close();
-			m_LastOpenedStream=0;
-		}
-		//Si ya existia la eliminamos
-		if (m_PDFDoc!=0){
-			delete m_PDFDoc;
-			m_PDFDoc=0;
-		}
+		CloseDoc();
 
 		//Intentamos abrir el documento sin clave		
 		Object obj;
 		obj.initNull();
 		StreamCallback *str = new StreamCallback((READFROMSTREAM)callback,fullLenght,0,gFalse,0,&obj);
 		m_PDFDoc = new PDFDoc(str); //,new GString(user_password),new GString(owner_password));
-		m_LastOpenedStream=str;
 		/*
 		if (m_PDFDoc->isOk()) {
 		   Catalog *cat = m_PDFDoc->getCatalog();
@@ -799,6 +810,11 @@
 			}
 			
 		}
+		if(m_PDFDoc->getNumPages()<1){
+			CloseDoc();
+			return errBadCatalog;	//There is nothing to show
+		}
+		m_LastOpenedStream=str;
 		m_LastOpenedFile.clear(); //No se especifico nombre dearchivo, habra que usar el metodo MakeSubstream del stream para el momento de exportar jpgs
 //		m_LastOpenedFile.insert((int)0,FileName,strlen(FileName));
 		//El archivo se cargo correctamente
@@ -837,18 +853,8 @@
 			delete m_splashOut;
 			m_splashOut=0;
 		}
-		//Si ya existia la eliminamos
-		if (m_PDFDoc!=0){
-			delete m_PDFDoc;
-			m_PDFDoc=0;
-		}
+		CloseDoc();
 
-#ifdef _MUPDF
-		if(_mupdf!=0){
-			delete _mupdf;
-			_mupdf=0;
-		}
-#endif
 		
 		//Establecemos el color del papel
 		/*SplashColor paperColor;
@@ -904,10 +910,9 @@
 			}
 			
 		}
-		if(m_LastOpenedStream){
-			m_LastOpenedStream->close();
-			delete m_LastOpenedStream;
-			m_LastOpenedStream = 0;
+		if(m_PDFDoc->getNumPages()<1){
+			CloseDoc();
+			return errBadCatalog;	//There is nothing to show
 		}
 		m_LastOpenedFile.clear();
 		m_LastOpenedFile.insert((int)0,FileName,(int)strlen(FileName));
@@ -925,6 +930,8 @@
 	long AFPDFDoc::RenderPageThread(long lhWnd, bool bForce)
 	{
 		if (m_PDFDoc != NULL) {
+			if(CheckCurrentPage()!=0)
+				return errBadPageNum;
 
 			if(m_splashOut!=0){
 				//Heuristically check if we have enough memory ;-)
@@ -965,7 +972,8 @@
 				
 				m_PageHeight =(long)( m_PageHeight * m_renderDPI/m_LastRenderDPI);
 				m_PageWidth  =(long)( m_PageWidth * m_renderDPI/m_LastRenderDPI);
-				m_Bitmap->Resize(m_PageWidth,m_PageHeight,m_renderDPI);
+				if(m_Bitmap)
+					m_Bitmap->Resize(m_PageWidth,m_PageHeight,m_renderDPI);
 
 				//Run thread
 				if (m_LastPageRenderedByThread != m_CurrentPage 
@@ -990,11 +998,12 @@
 					m_renderingThread = CreateThread(NULL,0,(LPTHREAD_START_ROUTINE)AFPDFDoc::RenderingThread,(LPVOID)tp,CREATE_SUSPENDED,0);
 					ResumeThread(m_renderingThread);
 				}
-			} catch(void *){
+			} catch(...){
 				return errOutOfMemory;
 			}
+			return 0;
 		}
-		return 0;
+		return errOpenFile;
 	}
 
 	int AFPDFDoc::RenderThreadFinished(AuxOutputDev *out, int page, bool enablePreRender)
@@ -1007,6 +1016,18 @@
 		}
 		bool byThread=m_PageRenderedByThread;
 		m_PageRenderedByThread=false;
+
+		//Nothing was rendered: do not keep an empty image
+		if(out->GetDataPtr()==NULL){
+			m_Bitmap=0;
+			RemoveFromCache(page);
+			m_LastPageRenderedByThread=-1;	//Try again the next time
+			m_renderingThread=0;
+			if(this->m_RenderFinishHandle!=0 && byThread)
+				this->m_RenderFinishHandle();
+			SetEvent(this->hRenderFinished);
+			return 0;
+		}
 
 		//Rendered bitmap by xpdf
 		//SplashBitmap * bitmap = out->getBitmap();
@@ -1108,6 +1129,8 @@
 	{
 
 		if (m_PDFDoc != NULL) {
+			if(CheckCurrentPage()!=0)
+				return errBadPageNum;
 
 			m_PageRenderedByThread=false;
 			
@@ -1179,6 +1202,11 @@
 					AFPDFDoc::RenderingThread((LPVOID)tp);
 					//At this point the m_Bitmap now contains the full page
 					delete tp;
+					if(m_renderFailed){
+						delete m_splashOut;
+						m_splashOut=0;
+						return errOutOfMemory;
+					}
 					m_Bitmap=GetBitmapCache(m_CurrentPage);
 					
 				} 
@@ -1217,11 +1245,12 @@
 				m_LastRenderDPI = m_renderDPI;
 				m_LastPageRendered=m_CurrentPage;
 
-			} catch(void *){
+			} catch(...){
 				return errOutOfMemory;
 			}
+			return 0;
 		}
-		return 0;
+		return errOpenFile;
 	}
 
 	GBool AFPDFDoc::callbackAbortDisplay(void *data)
@@ -1282,6 +1311,8 @@
 		paperColor[2] = 0xff;
 
 		PDFDoc *doc = m_PDFDoc; //this->createDoc(NULL);
+		if(doc==NULL || page<1 || page>doc->getNumPages())
+			return -1;
 		
 		m_thumbOut = new SplashOutputDev(splashModeBGR8, 4, gFalse, paperColor,gTrue,bAntialising?1:0);
 		
@@ -1320,54 +1351,27 @@
 			PDFDoc *doc;
 			double renderDPI=18;
 			int page=0;
-			bool render=true;
 			doc=(PDFDoc *)tp->doc;
 			renderDPI =tp->renderDPI;
 			page = tp->pageToRender;
 			renderDPI=IFZERO(renderDPI,18);
 			page=MAX(1,page);
-#ifdef _MUPDF
-				// if(SupportsMuPDF() && GetUseMuPDF()) {
-				if(SupportsMuPDF() && GetUseMuPDF() &&
-				   m_OwnerPassword.empty() && m_UserPassword.empty()){
-					if(LoadFromMuPDF())
-					{
-						fz_pixmap *im = _mupdf->display(tp->out,page,m_Rotation,renderDPI/72,callbackAbortDisplay,this);
-						if (im == NULL) render = true; // re-render by xPDF.
-						else {
-							tp->out->SetDataPtr((void *)im->samples);
-							tp->out->setSize(im->w,im->h);
-							tp->out->setPixmap(im);
-							Page *p = doc->getCatalog()->getPage(page);
-							double ctm[6];
-							double ictm[6];
-							p->getDefaultCTM(ctm,renderDPI,renderDPI,m_Rotation,gFalse,gTrue);
-							tp->out->setDefCTM(ctm);
-							//Invert CTM
-							double det = 1 / (ctm[0] * ctm[3] - ctm[1] * ctm[2]);
-							ictm[0] = ctm[3] * det;
-							ictm[1] = -ctm[1] * det;
-							ictm[2] = -ctm[2] * det;
-							ictm[3] = ctm[0] * det;
-							ictm[4] = (ctm[2] * ctm[5] - ctm[3] * ctm[4]) * det;
-							ictm[5] = (ctm[1] * ctm[4] - ctm[0] * ctm[5]) * det;
-							tp->out->setDefICTM(ictm);
-							render = false;
-						}
-					}
-				}
-#endif			
-			if(render && doc->getCatalog() && doc->getCatalog()->isOk()){
+			if(doc->getCatalog() && doc->getCatalog()->isOk()){
 				Page *p = doc->getCatalog()->getPage(page);
-				if(p && p->isOk()){
-					p->display(tp->out->getSplash(),renderDPI, renderDPI, 0,
-									gFalse, gTrue, gFalse,doc->getCatalog() /*,
-										callbackAbortDisplay,pdfDoc*/);
+				if(p && p->isOk() && displayPage(p,tp->out->getSplash(),renderDPI,0)){
 					tp->out->SetDataPtr(tp->out->getSplash()->getBitmap()->getDataPtr());
 						tp->out->setDefCTM(tp->out->getSplash()->getDefCTM());
 						tp->out->setDefICTM(tp->out->getSplash()->getDefICTM());
 						tp->out->setSize(tp->out->getSplash()->getBitmapWidth(),tp->out->getSplash()->getBitmapHeight());
 				}
+			}
+
+			if(tp->out->GetDataPtr()==NULL){
+				//Nothing was rendered
+				delete tp->out;
+				m_thumbOut=0;
+				delete tp;
+				return -1;
 			}
 
 			int bmWidth = tp->out->GetWidth();
@@ -1405,7 +1409,6 @@
 		PageMemory *bmpMem=0;
 		int page=0;
 		bool bSuccess =false;
-		bool render = true;
 		while(true){
 			param=0;
 			LPVOID lpParam =q->RemoveHead();
@@ -1416,38 +1419,9 @@
 				page = param->pageToRender;
 				renderDPI=IFZERO(renderDPI,18);
 				page=MAX(1,page);
-#ifdef _MUPDF
-				if(param->pdfDoc->SupportsMuPDF() && param->pdfDoc->GetUseMuPDF()){
-					if(param->pdfDoc->LoadFromMuPDF())
-					{
-						fz_pixmap *im = param->pdfDoc->_mupdf->display(param->out,page,param->pdfDoc->m_Rotation,renderDPI/72,callbackAbortDisplay,param->pdfDoc);
-						param->out->SetDataPtr((void *)im->samples);
-						param->out->setSize(im->w,im->h);
-						param->out->setPixmap(im);
-						Page *p = doc->getCatalog()->getPage(page);
-						double ctm[6];
-						double ictm[6];
-						p->getDefaultCTM(ctm,renderDPI,renderDPI,param->pdfDoc->m_Rotation,gFalse,gTrue);
-						param->out->setDefCTM(ctm);
-						//Invert CTM
-						double det = 1 / (ctm[0] * ctm[3] - ctm[1] * ctm[2]);
-						ictm[0] = ctm[3] * det;
-						ictm[1] = -ctm[1] * det;
-						ictm[2] = -ctm[2] * det;
-						ictm[3] = ctm[0] * det;
-						ictm[4] = (ctm[2] * ctm[5] - ctm[3] * ctm[4]) * det;
-						ictm[5] = (ctm[1] * ctm[4] - ctm[0] * ctm[5]) * det;
-						param->out->setDefICTM(ictm);
-						render =false;
-						render =false;
-					}
-				}
-#endif
-				if(render && doc->getCatalog() && doc->getCatalog()->isOk()){
+				if(doc->getCatalog() && doc->getCatalog()->isOk()){
 					Page *p = doc->getCatalog()->getPage(page);
-					if(p && p->isOk()){
-						p->display(param->out->getSplash(),renderDPI, renderDPI, 0,
-										gFalse, gTrue, gFalse,doc->getCatalog());
+					if(p && p->isOk() && displayPage(p,param->out->getSplash(),renderDPI,0)){
 						param->out->SetDataPtr(param->out->getSplash()->getBitmap()->getDataPtr());
 							param->out->setDefCTM(param->out->getSplash()->getDefCTM());
 							param->out->setDefICTM(param->out->getSplash()->getDefICTM());
@@ -1455,6 +1429,8 @@
 					}
 				}				
 				
+				bSuccess = param->out->GetDataPtr()!=NULL;
+				if(bSuccess){
 				int bmWidth = param->out->GetWidth();
 				int bmHeight = param->out->GetHeight();					
 
@@ -1470,7 +1446,7 @@
 				bmpMem->Dispose();
 				delete bmpMem;
 				bmpMem=0;
-				bSuccess=true;
+				}
 			}
 			if(param){
 				param->que->delQueue.Delete(0);
@@ -1491,7 +1467,7 @@
 		//Add a mutex?
 		::gLockMutex(&pdfDoc->hgMutex);
 		__try {
-			bool render = true;
+			pdfDoc->m_renderFailed=false;
 			double renderDPI =pdfDoc->m_renderDPI;
 			int page = pdfDoc->m_PageToRenderByThread;
 		
@@ -1502,56 +1478,16 @@
 			//globalParams->setPrintCommands(gTrue);
 			pdfDoc->m_LastPageRenderedByThread=page;
 
-#ifdef _MUPDF
-			//if(pdfDoc->SupportsMuPDF() && pdfDoc->GetUseMuPDF()) {
-			if(pdfDoc->SupportsMuPDF() && pdfDoc->GetUseMuPDF() &&
-			   pdfDoc->m_OwnerPassword.empty() && pdfDoc->m_UserPassword.empty()){
-				if(pdfDoc->LoadFromMuPDF())
-				{
-					fz_pixmap *im = pdfDoc->_mupdf->display(param->out,page,pdfDoc->m_Rotation,renderDPI/72,callbackAbortDisplay,pdfDoc);
-					if(im!=NULL){
-						param->out->SetDataPtr((void *)im->samples);
-						param->out->setSize(im->w,im->h);
-						param->out->setPixmap(im);
-						
-						Page *p = pdfDoc->m_PDFDoc->getCatalog()->getPage(page);
-						double ctm[6];
-						double ictm[6];
-						p->getDefaultCTM(ctm,renderDPI,renderDPI,pdfDoc->m_Rotation,gFalse,gTrue);
-						param->out->setDefCTM(ctm);
-						//Invert CTM
-						double det = 1 / (ctm[0] * ctm[3] - ctm[1] * ctm[2]);
-						ictm[0] = ctm[3] * det;
-						ictm[1] = -ctm[1] * det;
-						ictm[2] = -ctm[2] * det;
-						ictm[3] = ctm[0] * det;
-						ictm[4] = (ctm[2] * ctm[5] - ctm[3] * ctm[4]) * det;
-						ictm[5] = (ctm[1] * ctm[4] - ctm[0] * ctm[5]) * det;
-						param->out->setDefICTM(ictm);
-						render =false;
-					}
-				}
-			}
-#endif
-			if(render){
-				if(pdfDoc->m_sliceBox.NotEmpty()){
-					pdfDoc->m_PDFDoc->displayPageSlice(param->out->getSplash(),page,
-												renderDPI,renderDPI, pdfDoc->m_Rotation,
-												gFalse,gTrue,gFalse,
-												pdfDoc->m_sliceBox.left ,pdfDoc->m_sliceBox.top,
-												pdfDoc->m_sliceBox.width,pdfDoc->m_sliceBox.height,callbackAbortDisplay,pdfDoc);					
-				}else{
-					if(pdfDoc->m_PDFDoc->getCatalog() && pdfDoc->m_PDFDoc->getCatalog()->isOk()){
-						Page *p = pdfDoc->m_PDFDoc->getCatalog()->getPage(page);
-						if(p && p->isOk()){
-							p->display(param->out->getSplash(),renderDPI, renderDPI, pdfDoc->m_Rotation, 
-												gFalse, gTrue, gFalse,pdfDoc->m_PDFDoc->getCatalog(),
-												callbackAbortDisplay,pdfDoc);
-							param->out->SetDataPtr(param->out->getSplash()->getBitmap()->getDataPtr());
-							param->out->setDefCTM(param->out->getSplash()->getDefCTM());
-							param->out->setDefICTM(param->out->getSplash()->getDefICTM());
-							param->out->setSize(param->out->getSplash()->getBitmapWidth(),param->out->getSplash()->getBitmapHeight());
-						}
+			if(pdfDoc->m_PDFDoc->getCatalog() && pdfDoc->m_PDFDoc->getCatalog()->isOk()){
+				Page *p = pdfDoc->m_PDFDoc->getCatalog()->getPage(page);
+				if(p && p->isOk()){
+					pdfDoc->m_renderFailed = !displayPage(p,param->out->getSplash(),renderDPI,pdfDoc->m_Rotation,
+										callbackAbortDisplay,pdfDoc);
+					if(!pdfDoc->m_renderFailed){
+						param->out->SetDataPtr(param->out->getSplash()->getBitmap()->getDataPtr());
+						param->out->setDefCTM(param->out->getSplash()->getDefCTM());
+						param->out->setDefICTM(param->out->getSplash()->getDefICTM());
+						param->out->setSize(param->out->getSplash()->getBitmapWidth(),param->out->getSplash()->getBitmapHeight());
 					}
 				}
 			}
@@ -1560,26 +1496,6 @@
 			::gUnlockMutex(&pdfDoc->hgMutex);
 		}
 		return true;
-	}
-
-	bool AFPDFDoc::LoadFromMuPDF(){
-#ifdef _MUPDF
-		if(_mupdf == NULL){
-			_mupdf = new mupdfEngine();
-			if(this->_mupdf->LoadFile(this->m_LastOpenedFile.getCString(),const_cast<char*>(m_OwnerPassword.c_str()),const_cast<char*>(m_UserPassword.c_str()))){
-				delete _mupdf;
-				_mupdf=NULL;
-			}
-#ifdef PDFLIBNET_ORIGINAL
-			m_OwnerPassword.ReleaseBuffer();
-			m_UserPassword.ReleaseBuffer();
-#endif
-		}
-		return _mupdf!=NULL;
-#else
-		return false;
-#endif
-
 	}
 
 
@@ -2093,6 +2009,8 @@
 
 	long AFPDFDoc::FindText(const wchar_t *sText, long iPage, long SearchOrder, bool bCaseSensitive, bool bBackward, bool bMarkAll, bool bWholeDoc, bool bWholeWord, bool stopOnFirstPageResults)
 	{
+		if(m_PDFDoc==NULL)
+			return 0;
 		
 
 		double x0, y0, x1, y1;
@@ -2100,7 +2018,9 @@
 		long searchPage=0;
 		GBool rc, startAtTop, startAtLast, backward;
 		Unicode * ucstring;
-		TextOutputDev FindPage(NULL, gTrue, gFalse, gFalse);
+		TextOutputControl control;
+		control.mode = textOutPhysLayout;
+		TextOutputDev FindPage((char *)NULL, &control, gFalse);
 		
 #ifdef PDFLIBNET_ORIGINAL
 		CString theString(sText);
@@ -2130,11 +2050,16 @@
 		else
 			searchPage=iPage;
 
+		if(searchPage<1 || searchPage>m_PDFDoc->getNumPages()){
+			delete [] ucstring;
+			return 0;
+		}
+
 		/* use fixed DPI and rotation, this would lead to somehwere
 		 * wrong positioning displaying more than 300 DPI document
 		 * don't think it's a problem thought
 		 */
-		m_PDFDoc->displayPage(&FindPage, searchPage,
+		m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 			FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 		if (!FindPage.isOk()) {
@@ -2147,14 +2072,14 @@
 		while(true) {
 			//Buscar el texto
 			if(bWholeWord)
-					rc = FindPage.findTextWholeWord(ucstring, length,
+					rc = FindPage.findText(ucstring, length,
 				startAtTop, gTrue, startAtLast, gFalse,
-				bCaseSensitive, backward,
+				bCaseSensitive, backward, gTrue,
 				&x0, &y0, &x1, &y1);
 			else
 				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					bCaseSensitive, backward,
+					bCaseSensitive, backward, gFalse,
 					&x0, &y0, &x1, &y1);
 			//Si existen resultados, agregamos esta coincidencia a la lista
 			if (rc) {
@@ -2192,7 +2117,7 @@
 				return m_Selection.GetCount();
 			}
 			//Dibujar la siguiente pagina
-			m_PDFDoc->displayPage(&FindPage, searchPage,
+			m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 				FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 			if (!FindPage.isOk()) {
@@ -2209,6 +2134,8 @@
 	
 	long AFPDFDoc::FindNext(const wchar_t *sText)
 	{
+		if(m_PDFDoc==NULL)
+			return 0;
 		
 
 		if (!m_SearchStarted)
@@ -2220,7 +2147,9 @@
 		searchPage=m_SearchPage;
 		GBool rc, startAtTop, startAtLast;
 		Unicode * ucstring;
-		TextOutputDev FindPage(NULL, gTrue, gFalse, gFalse);
+		TextOutputControl control;
+		control.mode = textOutPhysLayout;
+		TextOutputDev FindPage((char *)NULL, &control, gFalse);
 
 #ifdef PDFLIBNET_ORIGINAL
 		CString theString(sText);
@@ -2246,7 +2175,7 @@
 		 * wrong positioning displaying more than 300 DPI document
 		 * don't think it's a problem thought
 		 */
-		m_PDFDoc->displayPage(&FindPage, searchPage,
+		m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 			FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 		if (!FindPage.isOk()) {
@@ -2259,16 +2188,16 @@
 		while(true) {
 			if(m_searchWholeWord){
 					//Buscar el texto
-				rc = FindPage.findTextWholeWord(ucstring, length,
+				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					m_bCaseSensitive, gFalse,
+					m_bCaseSensitive, gFalse, gTrue,
 					&x0, &y0, &x1, &y1);
 			}else{
 
 				//Buscar el texto
 				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					m_bCaseSensitive, gFalse,
+					m_bCaseSensitive, gFalse, gFalse,
 					&x0, &y0, &x1, &y1);
 			}
 
@@ -2292,7 +2221,7 @@
 					return m_Selection.GetCount();
 				}
 				//Dibujar la siguiente pagina
-				m_PDFDoc->displayPage(&FindPage, searchPage,
+				m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 					FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 				//Si no se mostro correctamente, salir
 				if (!FindPage.isOk()) {
@@ -2313,6 +2242,8 @@
 
 	long AFPDFDoc::FindPrior(const  wchar_t *sText)
 	{
+		if(m_PDFDoc==NULL)
+			return 0;
 		
 
 		if (!m_SearchStarted)
@@ -2324,7 +2255,9 @@
 		searchPage=m_SearchPage;
 		GBool rc, startAtTop, startAtLast;
 		Unicode * ucstring;
-		TextOutputDev FindPage(NULL, gTrue, gFalse, gFalse);
+		TextOutputControl control;
+		control.mode = textOutPhysLayout;
+		TextOutputDev FindPage((char *)NULL, &control, gFalse);
 
 #ifdef PDFLIBNET_ORIGINAL
 		CString theString(sText);
@@ -2350,7 +2283,7 @@
 		 * wrong positioning displaying more than 300 DPI document
 		 * don't think it's a problem thought
 		 */
-		m_PDFDoc->displayPage(&FindPage, searchPage,
+		m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 			FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 		if (!FindPage.isOk()) {
@@ -2363,15 +2296,15 @@
 		while(true) {
 			if(m_searchWholeWord){
 				//Buscar el texto
-				rc = FindPage.findTextWholeWord(ucstring, length,
+				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					m_bCaseSensitive,gTrue,
+					m_bCaseSensitive,gTrue, gTrue,
 					&x0, &y0, &x1, &y1);
 			}else{
 				//Buscar el texto
 				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					m_bCaseSensitive,gTrue,
+					m_bCaseSensitive,gTrue, gFalse,
 					&x0, &y0, &x1, &y1);
 			}
 
@@ -2395,7 +2328,7 @@
 					return m_Selection.GetCount();
 				}
 				//Dibujar la siguiente pagina
-				m_PDFDoc->displayPage(&FindPage, searchPage,
+				m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 					FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 				//Si no se mostro correctamente, salir
 				if (!FindPage.isOk()) {
@@ -2433,18 +2366,27 @@
 	}
 
 	long AFPDFDoc::PrintToFile(LPCTSTR fileName, int fromPage, int toPage){
+		if(m_PDFDoc==NULL)
+			return errOpenFile;
 		if(!m_PDFDoc->okToPrint())
 			return -1;
+		if(fromPage<1 || toPage>m_PDFDoc->getNumPages())
+			return errBadPageNum;
 				
-		PSOutputDev *psOut =new PSOutputDev((char *)fileName,m_PDFDoc->getXRef(),m_PDFDoc->getCatalog(),fromPage,toPage,psModePS);
+		PSOutputDev *psOut =new PSOutputDev((char *)fileName,m_PDFDoc,fromPage,toPage,psModePS);
 		if(!psOut->isOk()){
 			delete psOut;
 			return -2;
 		}
-		m_PDFDoc->displayPages(psOut,fromPage,toPage,PRINT_DPI,PRINT_DPI,0,gTrue,globalParams->getPSCrop(),gTrue);
+		long ret=0;
+		try{
+			m_PDFDoc->displayPages(psOut,NULL,fromPage,toPage,PRINT_DPI,PRINT_DPI,0,gTrue,globalParams->getPSCrop(),gTrue);
+		}catch(...){
+			ret=errOutOfMemory;
+		}
 
-		delete psOut;
-		return 0;
+		delete psOut;	//Closes the file
+		return ret;
 	}
 
 	bool AFPDFDoc::NoEmbedFontExists() {
@@ -2458,25 +2400,35 @@
 				if (NoEmbedFontExists(resDict, doc)) return true;
 			}
 			
-			Object obj1, obj2;
-			Annots* annots = new Annots(doc->getXRef(), doc->getCatalog(), page->getAnnots(&obj1));
-			obj1.free();
-			for (int i = 0; i < annots->getNumAnnots(); ++i) {
-				if (annots->getAnnot(i)->getAppearance(&obj1)->isStream()) {
-					obj1.streamGetDict()->lookup("Resources", &obj2);
-					if (obj2.isDict()) {
-						if (NoEmbedFontExists(obj2.getDict(), doc)) {
-							obj2.free();
-							obj1.free();
-							delete annots;
-							return true;
+			//The Annots class of xpdf leaves out the form fields: read the array
+			Object annots;
+			page->getAnnots(&annots);
+			bool found = false;
+			for (int i = 0; annots.isArray() && !found && i < annots.arrayGetLength(); ++i) {
+				Object annot, ap, as, normal, resources;
+				if (annots.arrayGet(i, &annot)->isDict()) {
+					if (annot.dictLookup("AP", &ap)->isDict()) {
+						ap.dictLookup("N", &normal);
+						if (normal.isDict() && annot.dictLookup("AS", &as)->isName()) {
+							Object state;
+							normal.dictLookup(as.getName(), &state);
+							normal.free();
+							normal = state;
 						}
+						as.free();
+						if (normal.isStream()) {
+							if (normal.streamGetDict()->lookup("Resources", &resources)->isDict())
+								found = NoEmbedFontExists(resources.getDict(), doc);
+							resources.free();
+						}
+						normal.free();
 					}
-					obj2.free();
+					ap.free();
 				}
-				obj1.free();
+				annot.free();
 			}
-			delete annots;
+			annots.free();
+			if (found) return true;
 		}
 		
 		return false;
@@ -2484,6 +2436,8 @@
 
 	long AFPDFDoc::FindFirst(const wchar_t *sText, long SearchOrder, bool Backward, bool WholeWord)
 	{
+		if(m_PDFDoc==NULL)
+			return 0;
 		
 
 		double x0, y0, x1, y1;
@@ -2492,7 +2446,9 @@
 		long searchPage=0;
 		GBool rc, startAtTop, startAtLast, backward;
 		Unicode * ucstring;
-		TextOutputDev FindPage(NULL, gTrue, gFalse, gFalse);
+		TextOutputControl control;
+		control.mode = textOutPhysLayout;
+		TextOutputDev FindPage((char *)NULL, &control, gFalse);
 
 #ifdef PDFLIBNET_ORIGINAL
 		CString theString(sText);
@@ -2530,7 +2486,7 @@
 		 * wrong positioning displaying more than 300 DPI document
 		 * don't think it's a problem thought
 		 */
-		m_PDFDoc->displayPage(&FindPage, searchPage,
+		m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 			FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 		if (!FindPage.isOk()) {
@@ -2544,15 +2500,15 @@
 			
 			if(WholeWord){
 				//Make a whole word search!
-				rc = FindPage.findTextWholeWord(ucstring, length,
+				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					(m_bCaseSensitive?gTrue:gFalse), backward,
+					(m_bCaseSensitive?gTrue:gFalse), backward, gTrue,
 					&x0, &y0, &x1, &y1);
 			}else{
 				//Buscar el texto
 				rc = FindPage.findText(ucstring, length,
 					startAtTop, gTrue, startAtLast, gFalse,
-					(m_bCaseSensitive?gTrue:gFalse), backward,
+					(m_bCaseSensitive?gTrue:gFalse), backward, gFalse,
 					&x0, &y0, &x1, &y1);
 			}
 			//Si existen resultados, agregamos esta coincidencia a la lista
@@ -2582,7 +2538,7 @@
 				break;
 			}
 			//Dibujar la siguiente pagina
-			m_PDFDoc->displayPage(&FindPage, searchPage,
+			m_PDFDoc->displayPage(&FindPage, NULL, searchPage,
 				FIND_DPI, FIND_DPI, 0, gFalse, gTrue, gFalse);
 
 			if (!FindPage.isOk()) {
@@ -2669,7 +2625,7 @@
 
 	Links *AFPDFDoc::GetLinksPage(long iPage)
 	{
-		Catalog *c = m_PDFDoc->getCatalog();
+		Catalog *c = m_PDFDoc ? m_PDFDoc->getCatalog() : 0;
 		if(c){
 			Links *l=m_PDFDoc->getLinks(iPage);
 			return l;
@@ -2704,9 +2660,14 @@
 	{
 		string_type errmsg;
 		DWORD waitRes=0;
+		if(m_PDFDoc==NULL)
+			return errOpenFile;
+		if(fromPage<1 || toPage>m_PDFDoc->getNumPages())
+			return errBadPageNum;
 		//If the current rendered page is the same requested
 		if(renderDPI ==  this->m_renderDPI
 			&& fromPage == this->m_LastPageRenderedByThread
+			&& m_splashOut!=0 && m_splashOut->GetDataPtr()!=NULL
 			&& toPage == fromPage){
 
 			if (m_renderingThread!=0)
@@ -2758,64 +2719,180 @@
 				GetExitCodeThread(m_exportJpgThread,&exitcode);
 				if (exitcode==STILL_ACTIVE){	
 					//Cancel event
-					SetEvent(this->hExportJpgCancel);
+					SetEvent(m_exportJob->hCancel);
 					//Wait for finished
-					WaitForSingleObject(this->hExportJpgFinished,INFINITE);
+					WaitForSingleObject(m_exportJob->hFinished,INFINITE);
 				}
-				CloseHandle(m_exportJpgThread);
-				m_exportJpgThread=0;
-
+				ReleaseExportJob();
 			}
 			
-			if(this->hExportJpgCancel ==0){
-				this->hExportJpgCancel = CreateEvent(NULL,TRUE,FALSE,TEXT("CancellEvent"));
-				this->hExportJpgCancelled = CreateEvent(NULL,TRUE,FALSE,TEXT("CancelledEvent"));
-				this->hExportJpgFinished = CreateEvent(NULL,TRUE,FALSE,TEXT("FinishedEvent"));
-			}
-			ResetEvent(this->hExportJpgCancel);
-			ResetEvent(this->hExportJpgCancelled);
-			ResetEvent(this->hExportJpgFinished);
-			ExportParams *p=new ExportParams;
-			p->_this = this;
-			p->fileName =new char[strlen(fileName)+1];
-			strcpy(p->fileName,fileName);
+			ExportJob *p=new ExportJob(this,fileName);
 			p->rotation=m_Rotation;
 			p->renderDPI = renderDPI;
 			p->fromPage = fromPage;
 			p->toPage = toPage;
 			p->quality =quality;
-			p->WaitTime = waitProc;
+			m_exportJob = p;
+			p->AddRef();	//Reference of the thread
 			DWORD dThread;
-			m_exportJpgThread = CreateThread(NULL,0,(LPTHREAD_START_ROUTINE)AFPDFDoc::ExportingJpgThread,(LPVOID)p,THREAD_PRIORITY_NORMAL,&dThread);
-
-//			m_exportJpgThread->m_bAutoDelete=false;
-//			m_exportJpgThread->ResumeThread();
-			if(waitProc==-1){
-				::WaitForSingleObject(this->hExportJpgFinished,INFINITE);
-			}else if(waitProc>0){
-				::WaitForSingleObject(this->hExportJpgFinished,waitProc);
+			m_exportJpgThread = CreateThread(NULL,0,(LPTHREAD_START_ROUTINE)AFPDFDoc::ExportingJpgThread,(LPVOID)p,CREATE_SUSPENDED,&dThread);
+			if(m_exportJpgThread==0){
+				p->Release();
+				ReleaseExportJob();
+				return 1;
 			}
+
+			//The document can be disposed by a handler or another thread during the wait
+			p->AddRef();
+			ResumeThread(m_exportJpgThread);
+			if(waitProc==-1){
+				::WaitForSingleObject(p->hFinished,INFINITE);
+			}else if(waitProc>0){
+				::WaitForSingleObject(p->hFinished,waitProc);
+			}
+			waitRes = p->result;
+			p->Release();
 
 			return waitRes;
 		}
 	}
 
 	void AFPDFDoc::CancelJpgSave(){
-		SetEvent(this->hExportJpgCancel);
+		if(m_exportJob!=0)
+			SetEvent(m_exportJob->hCancel);
 	}
+
+	void AFPDFDoc::ReleaseExportJob(){
+		if(m_exportJpgThread!=0){
+			CloseHandle(m_exportJpgThread);
+			m_exportJpgThread=0;
+		}
+		if(m_exportJob!=0){
+			m_exportJob->Release();
+			m_exportJob=0;
+		}
+	}
+
+	ExportJob::ExportJob(AFPDFDoc *owner, const char *file)
+		: _this(owner)
+		, fromPage(0)
+		, toPage(0)
+		, quality(0)
+		, renderDPI(0)
+		, rotation(0)
+		, result(0)
+		, doc(0)
+		, splashOut(0)
+		, refs(1)
+		, detached(0)
+		, inCallback(false)
+	{
+		fileName = new char[strlen(file)+1];
+		strcpy(fileName,file);
+		//Unnamed events: a name would be shared with other instances and processes
+		hCancel = CreateEvent(NULL,TRUE,FALSE,NULL);
+		hFinished = CreateEvent(NULL,TRUE,FALSE,NULL);
+		InitializeCriticalSection(&lock);
+	}
+
+	ExportJob::~ExportJob(){
+		DeleteDoc();
+		DeleteCriticalSection(&lock);
+		CloseHandle(hCancel);
+		CloseHandle(hFinished);
+		delete[] fileName;
+	}
+
+	void ExportJob::AddRef(){
+		InterlockedIncrement(&refs);
+	}
+
+	void ExportJob::Release(){
+		if(InterlockedDecrement(&refs)==0)
+			delete this;
+	}
+
+	void ExportJob::DeleteDoc(){
+		if(doc!=NULL)
+			delete doc;
+		doc=NULL;
+		if(splashOut!=NULL)
+			delete splashOut;
+		splashOut=NULL;
+	}
+
+	bool ExportJob::BeginCallback(){
+		EnterCriticalSection(&lock);
+		inCallback = detached==0;
+		bool ret = inCallback;
+		LeaveCriticalSection(&lock);
+		return ret;
+	}
+
+	bool ExportJob::EndCallback(){
+		EnterCriticalSection(&lock);
+		inCallback = false;
+		bool ret = detached==0;
+		LeaveCriticalSection(&lock);
+		return ret;
+	}
+
+	void ExportJob::Detach(){
+		EnterCriticalSection(&lock);
+		InterlockedExchange(&detached,1);
+		SetEvent(hCancel);
+		bool wait = !inCallback;
+		//Do not wait for a user handler: it may be waiting for this thread (Control.Invoke),
+		//or be the caller. The export does not touch the document after the handler returns,
+		//so it can be closed here.
+		if(!wait)
+			DeleteDoc();
+		LeaveCriticalSection(&lock);
+		if(wait)
+			WaitForSingleObject(hFinished,INFINITE);
+	}
+
+	GBool ExportJob::AbortCheck(void *data){
+		return ((ExportJob *)data)->detached!=0 ? gTrue : gFalse;
+	}
+
+	//Name of the jpg of a page: the given name for a single page, and the name
+	//with the page number (out_001.jpg) when several pages are exported
+	static string_type exportJpgName(const char *fileName, int page, int fromPage, int toPage)
+	{
+		string_type name(fileName);
+		if(fromPage>=toPage)
+			return name;
+		//Find the extension. The second byte of a multibyte character can be a backslash
+		size_t ext = string_type::npos;
+		for(size_t i=0;i<name.size();i++){
+			if(IsDBCSLeadByte((BYTE)name[i]))
+				i++;
+			else if(name[i]=='.')
+				ext = i;
+			else if(name[i]=='\\' || name[i]=='/' || name[i]==':')
+				ext = string_type::npos;
+		}
+		if(ext==string_type::npos)
+			ext = name.size();
+		//Same number of digits for all the pages, to keep the files sorted
+		int digits = 3;
+		for(int n=toPage/1000;n>0;n/=10)
+			digits++;
+		char number[32];
+		sprintf(number,"_%0*d",digits,page);
+		return name.insert(ext,number);
+	}
+
 	UINT AFPDFDoc::ExportingJpgThread( LPVOID param )
 	{
-		ExportParams *exp = (ExportParams *)param;
-		PDFDoc *doc;
-		
-		doc = exp->_this->createDoc(NULL);
-		
-		SplashOutputDev	*splashOut=NULL;
+		ExportJob *exp = (ExportJob *)param;
 		int eError=0;
 		string_type errMessage;
-		string_type fileName(exp->fileName);
 
-		if(doc!=NULL){
+		exp->doc = exp->_this->createDoc(NULL);
+
+		if(exp->doc!=NULL){
 			SplashColor paperColor;
 			paperColor[0] = 0xff;
 			paperColor[1] = 0xff;
@@ -2835,49 +2912,66 @@
 			bmi.bmiColors[0].rgbReserved = 0;
 			
 
-			splashOut = new SplashOutputDev(splashModeBGR8, 4, gFalse, paperColor,gTrue,globalParams->getAntialias());
+			SplashOutputDev *splashOut = new SplashOutputDev(splashModeBGR8, 4, gFalse, paperColor,gTrue,globalParams->getAntialias());
+			exp->splashOut = splashOut;
 			splashOut->setVectorAntialias(globalParams->getVectorAntialias());
-			splashOut->startDoc(doc->getXRef());
+			splashOut->startDoc(exp->doc->getXRef());
 		
 			for(int page=exp->fromPage;page<=exp->toPage;page++){
-				DWORD waitRes = WaitForSingleObject(exp->_this->hExportJpgCancel,0);
-				if(waitRes ==  WAIT_OBJECT_0){
-					SetEvent(exp->_this->hExportJpgCancelled);
+				if(WaitForSingleObject(exp->hCancel,0) == WAIT_OBJECT_0){
 					eError=1;
 					break;//Process canceled
-				}else{
-					if(exp->_this->m_ExportProgressHandle != 0){
-						if(!exp->_this->m_ExportProgressHandle(exp->toPage-exp->fromPage+1,page-exp->fromPage+1) !=0){
-							SetEvent(exp->_this->hExportJpgCancelled);
-							eError=4;
-							break;
-						}
-					}
+				}
+				if(!exp->BeginCallback()){
+					eError=1;
+					break;//Document disposed
+				}
+				PROGRESSHANDLE progress = exp->_this->m_ExportProgressHandle;
+				bool goOn = progress==0 || progress(exp->toPage-exp->fromPage+1,page-exp->fromPage+1)!=0;
+				if(!exp->EndCallback()){
+					eError=1;
+					break;//Document disposed by or during the handler
+				}
+				if(!goOn){
+					eError=4;
+					break;
+				}
 
-					doc->displayPage(splashOut,page, 
-							exp->renderDPI, exp->renderDPI, exp->rotation, 
-							gFalse, gTrue, gFalse,0,0);
+				if(!displayPage(exp->doc->getCatalog()->getPage(page),splashOut,exp->renderDPI,exp->rotation,
+						ExportJob::AbortCheck,exp)){
+					eError=5;
+					break;
+				}
+				if(ExportJob::AbortCheck(exp)){
+					eError=1;
+					break;//The page is incomplete, do not write it
+				}
 			
-					bmi.bmiHeader.biWidth = splashOut->getBitmap()->getWidth();
-					bmi.bmiHeader.biHeight = splashOut->getBitmap()->getHeight();
-					
-					if(JpegFromDib((HANDLE)splashOut->getBitmap()->getDataPtr(),&bmi,exp->quality,fileName,errMessage)!=0){
-						eError=3;
-						break;
-					}
-					
+				bmi.bmiHeader.biWidth = splashOut->getBitmap()->getWidth();
+				bmi.bmiHeader.biHeight = splashOut->getBitmap()->getHeight();
+				
+				string_type fileName = exportJpgName(exp->fileName,page,exp->fromPage,exp->toPage);
+				if(JpegFromDib((HANDLE)splashOut->getBitmap()->getDataPtr(),&bmi,exp->quality,fileName,errMessage)!=0){
+					eError=3;
+					break;
 				}
 			}
 		}else{
 			eError=2;
 		}
-		if(doc!=NULL)
-			delete doc;
-		if(splashOut!=NULL)
-			delete splashOut;
-		SetEvent(exp->_this->hExportJpgFinished); 
-		if(exp->_this->m_ExportFinishHandle !=0)
-			exp->_this->m_ExportFinishHandle();
+		exp->DeleteDoc();
+		//A cancelled export is not an error
+		exp->result = eError==2 ? errOpenFile : eError==3 ? errFileIO : eError==5 ? errOutOfMemory : 0;
+
+		//Get the handler before the signal: afterwards the document can be deleted
+		NOTIFYHANDLE finished=0;
+		if(exp->BeginCallback())
+			finished = exp->_this->m_ExportFinishHandle;
+		SetEvent(exp->hFinished);
+		if(finished!=0)
+			finished();
+		exp->EndCallback();
+		exp->Release();
 		return eError;
 	}
 
@@ -3042,6 +3136,10 @@
 		  FILE *f;
 		  Object info;
 //		  GBool ok;
+		  if(m_PDFDoc==NULL)
+			return errOpenFile;
+		  if(firstPage<1 || lastPage>m_PDFDoc->getNumPages())
+			return errBadPageNum;
 		  GString *textFileName = new GString(fileName);
 		 // check for copy permission
 		  if (!m_PDFDoc->okToCopy()) {
@@ -3120,11 +3218,17 @@
 		  }
 
 		  // write text file
-		  textOut = new TextOutputDev(textFileName->getCString(),
-			  physLayout?1:0, rawOrder?1:0, htmlMeta?1:0);
+		  TextOutputControl control;
+		  control.mode = rawOrder ? textOutRawOrder : physLayout ? textOutPhysLayout : textOutReadingOrder;
+		  textOut = new TextOutputDev(textFileName->getCString(), &control, htmlMeta?1:0);
 		  if (textOut->isOk()) {
-			m_PDFDoc->displayPages(textOut, firstPage, lastPage, 72, 72, 0,
+			try{
+				m_PDFDoc->displayPages(textOut, NULL, firstPage, lastPage, 72, 72, 0,
 					  gFalse, gTrue, gFalse);
+			}catch(...){
+				delete textOut;	//Closes the file
+				return errOutOfMemory;
+			}
 		  } else {
 			delete textOut;
 			return 2;
@@ -3153,6 +3257,8 @@
 	}
 
 	LinkDest *AFPDFDoc::findDest(char *destName){
+		if(m_PDFDoc==NULL)
+			return NULL;
 		GString s(destName);
 		return this->m_PDFDoc->getCatalog()->findDest(&s);
 	}
@@ -3180,15 +3286,6 @@
 			}
 		}
 		return false;
-	}
-
-	void AFPDFDoc::SetSliceBox(int x, int y, int w, int h){
-		m_sliceBox.left=x;
-		m_sliceBox.right = x+w;
-		m_sliceBox.bottom = y+h;
-		m_sliceBox.top=x;
-		m_sliceBox.width=w;
-		m_sliceBox.height=h;
 	}
 
 	bool AFPDFDoc::getNeedNonText(){ return _needNonText; }

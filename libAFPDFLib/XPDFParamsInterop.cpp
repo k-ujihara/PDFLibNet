@@ -1,5 +1,6 @@
 #include "afpdfdoc.h"
 #include "XPDFParamsInterop.h"
+#include "StdStreamRedirect.h"
 
 #include "globalParams.h"
 #include "unicodemap.h"
@@ -49,8 +50,8 @@ bool XPDFParamsInterop::getPrintError(){
 	return globalParams->getErrQuiet()?true:false;
 }
 void  XPDFParamsInterop::setPrintErrorFile(char *fileName){
-	freopen( fileName, "w", stderr );
-	freopen( fileName, "w", stdout );
+	redirectStdStream( fileName, stderr );
+	redirectStdStream( fileName, stdout );
 }
 
 void  XPDFParamsInterop::setEncoding(char *encoding){
