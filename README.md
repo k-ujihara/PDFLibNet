@@ -59,10 +59,14 @@ because the DLL is strong-named: changing it breaks applications that were built
 
 ## Making a release
 
-1. Set the file version, commit, and tag the commit: `git tag v2.1.0.0`
-2. Run `packaging\Make-Release.cmd v2.1.0.0`. It builds the tag in a new folder, runs the tests, and makes
-   `packaging\results\PDFLibNet-2.1.0.0-x64.zip`. It does not publish anything.
-3. Push the tag, and attach the zip file to a GitHub release.
+Development takes place on `develop`. Pushing to it does not start a build.
+
+1. Set the file version, and open a pull request from `develop` to `master`. GitHub Actions builds and tests it.
+   Use a draft pull request if it is not a release candidate yet.
+2. Merge it, tag the commit on `master`, and push the tag: `git tag v2.1.0.0`, `git push origin v2.1.0.0`
+3. GitHub Actions builds and tests the tag, and makes a draft release with the zip file. Check it, and publish it.
+
+To make the same zip file on your computer, run `packaging\Make-Release.cmd v2.1.0.0`. It does not publish anything.
 
 ## Changes in 2.1.0.0
 

@@ -1,0 +1,47 @@
+# Makes a draft release from a tag such as v2.1.0.0. Check it, and publish it on the GitHub page
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check that the tag is on master
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE) { Write-Host "::error::$env:GITHUB_REF_NAME is not on master"; exit 1 }
+
+      - name: Build, test, and make the zip file
+        shell: pwsh
+        run: |
+          & packaging\Make-Release.cmd $env:GITHUB_REF_NAME
+          exit $LASTEXITCODE
+
+      - name: Make a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-Item packaging\results\*.zip
+          gh release create $env:GITHUB_REF_NAME $zip.FullName --draft --verify-tag --generate-notes --title "PDFLibNet $($env:GITHUB_REF_NAME.TrimStart('v'))"
+          exit $LASTEXITCODE
+
+      - name: Keep the logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-logs
+          path: packaging/results/**/*.log
+          if-no-files-found: ignore
